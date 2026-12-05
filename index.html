@@ -441,7 +441,6 @@ const CATS = [
   {id:'pulseras', n:'Pulseras'}
 ];
 const DEPTOS = ['Santander','Amazonas','Antioquia','Arauca','Atlántico','Bogotá D.C.','Bolívar','Boyacá','Caldas','Caquetá','Casanare','Cauca','Cesar','Chocó','Córdoba','Cundinamarca','Guainía','Guaviare','Huila','La Guajira','Magdalena','Meta','Nariño','Norte de Santander','Putumayo','Quindío','Risaralda','San Andrés y Providencia','Sucre','Tolima','Valle del Cauca','Vaupés','Vichada'];
-const ESTADOS = ['Pendiente de pago','Pagado · por enviar','Contraentrega · por enviar','Enviado','Entregado'];
 const PAGO_TXT = {'Nequi':'Nequi','Bre-B':'Bre-B','Contraentrega':'Contraentrega'};
 const fmt = n => new Intl.NumberFormat('es-CO',{style:'currency',currency:'COP',maximumFractionDigits:0}).format(n||0);
 const esc = s => String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -461,12 +460,33 @@ function art(cat){
   else s=`<path d="M45 118 C45 70 155 70 155 118 Z" fill="${p}" stroke="${l}" stroke-width="4"/><path d="M40 118 H165 C178 118 182 132 168 134 H40 C32 134 32 118 40 118Z" fill="${l}"/><circle cx="100" cy="74" r="5" fill="${l}"/><path d="M100 76 V116" stroke="${l}" stroke-width="2"/>`;
   return `<svg viewBox="0 0 200 200" role="img" aria-label="${esc(catName(cat))}">${bg}${s}</svg>`;
 }
-const pic = (p,i=0) => (p.imgs&&p.imgs[i]) ? `<img src="${p.imgs[i]}" alt="${esc(p.nombre)}">` : art(p.cat);
+const pic = (p,i=0) => (p.imgs&&p.imgs[i]) ? `<img src="${esc(p.imgs[i])}" alt="${esc(p.nombre)}">` : art(p.cat);
 
 /* ---------- Datos: productos y precios vienen de la hoja de Google ---------- */
 const API_URL = 'https://script.google.com/macros/s/AKfycbw4etozFEoBEVDiy6nVsVRPgobtrVPkeHBM0-bO8ZyFDYwFdj-iTDurJaba_S19--b-Rw/exec';
 const db = { settings:{ nequi:'3212972635', llave:'3212972635', titular:'Daniel Sánchez Vergel', envioGratis:60000, envioCosto:18000 }, products:[] };
 let loadState = 'loading';
+/* ---------- Cloudflare Turnstile (anti-bots). Se activa solo si la hoja tiene "turnstile_sitekey" en Ajustes ---------- */
+const ts = { key:'', token:'', id:null, loading:null };
+function tsLoad(){
+  if(!ts.key) return Promise.resolve(false);
+  if(window.turnstile) return Promise.resolve(true);
+  if(!ts.loading) ts.loading = new Promise(res=>{ const sc=document.createElement('script');
+    sc.src='https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'; sc.async=true;
+    sc.onload=()=>res(true); sc.onerror=()=>{ ts.loading=null; res(false); }; document.head.appendChild(sc); });
+  return ts.loading;
+}
+function tsMount(){
+  const box=$('tsBox'); if(!box||!ts.key) return;
+  tsLoad().then(ok=>{
+    if(!ok||!window.turnstile||!document.body.contains(box)) return;
+    if(ts.id!==null){ try{ turnstile.remove(ts.id) }catch(e){} ts.id=null; }
+    ts.token='';
+    ts.id=turnstile.render(box,{ sitekey:ts.key, language:'es', appearance:'interaction-only',
+      callback:t=>{ ts.token=t; }, 'expired-callback':()=>{ ts.token=''; }, 'error-callback':()=>{ ts.token=''; } });
+  });
+}
+function tsReset(){ ts.token=''; if(ts.id!==null&&window.turnstile){ try{ turnstile.reset(ts.id) }catch(e){} } }
 /* Cuánto se transfiere y cuánto cobra la transportadora al entregar */
 function cobros(o){
   const env=o.envioGratis?0:(o.envio||0), tot=o.subtotal+env;
@@ -489,7 +509,8 @@ async function loadProducts(){
       imgs:(p.fotos||[]).map(f=>/^https?:\/\//.test(f)?f:'img/prod/'+f) }));
     if(j.envioGratisDesde) db.settings.envioGratis = j.envioGratisDesde;
     if(j.valorEnvio) db.settings.envioCosto = j.valorEnvio;
-    cart = cart.filter(c=>prod(c.id)); saveCart();
+    if(j.turnstileSiteKey) ts.key = j.turnstileSiteKey;
+    cart = cart.filter(c=>{ const p=prod(c.id); if(!p||!p.precio||p.stock<=0) return false; c.qty=Math.min(c.qty,p.stock); return true; }); saveCart();
     loadState = 'ok';
   }catch(e){ loadState = 'error'; }
   renderGrid(); updateCount();
@@ -564,7 +585,7 @@ function openProduct(id){
     <div class="pm">
       <div>
         <div class="big">${pic(p,idx)}${matTag(p)}</div>
-        ${n>1?`<div class="thumbs">${p.imgs.map((s,i)=>`<button data-i="${i}" aria-pressed="${i===idx}"><img src="${s}" alt="Foto ${i+1}"></button>`).join('')}</div>`:''}
+        ${n>1?`<div class="thumbs">${p.imgs.map((s,i)=>`<button data-i="${i}" aria-pressed="${i===idx}"><img src="${esc(s)}" alt="Foto ${i+1}"></button>`).join('')}</div>`:''}
       </div>
       <div class="txt">
         <span class="cat" style="font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)">${esc(catName(p.cat))}</span>
@@ -598,10 +619,12 @@ $('overlay').onclick=closeAll;
 document.addEventListener('keydown',e=>{ if(e.key==='Escape') closeAll(); });
 
 /* ---------- Carrito y compra ---------- */
-let step=1, form={}, lastOrder=null, comprobante=null;
+let step=1, form={}, lastOrder=null;
 $('cartBtn').onclick=()=>{ step=1; openDrawer(); };
 function openDrawer(){ renderDrawer(); $('drawer').hidden=false; $('overlay').hidden=false; }
 function stepsBar(){ const s=['Carrito','Envío y pago','Listo']; return `<div class="steps">${s.map((t,i)=>`<span class="${i<step?'on':''}">${t}</span>`).join('')}</div>`; }
+/* Celular: acepta +57, espacios y guiones; deja solo los dígitos nacionales */
+const celNum = v => { let t=String(v||'').replace(/\D/g,''); if(t.length===12&&t.startsWith('57')) t=t.slice(2); return t; };
 const norm = t => String(t||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
 const esLocal = f => !!f && norm(f.depto)==='santander' && norm(f.ciudad).includes('carmen');
 const gratis = sub => sub>=db.settings.envioGratis || esLocal(form);
@@ -686,6 +709,7 @@ function renderDrawer(){
           <label class="opt optc"><input type="radio" name="trans" value="Servientrega" ${form.trans==='Servientrega'?'checked':''}><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 7h11v9h-11zM13.5 10h4l3 3v3h-7z"/><circle cx="6.5" cy="17.5" r="1.8"/><circle cx="17" cy="17.5" r="1.8"/></svg></span><span><b>Servientrega</b></span></label>
         </div>
       </fieldset>`}
+      <div id="tsBox" style="display:flex;justify-content:center"></div>
       <div class="err" id="coErr" hidden></div>
     </form>
     <div class="dfoot" id="coFoot"></div>`;
@@ -712,6 +736,7 @@ function renderDrawer(){
         <button class="btn ghost" data-back>Volver al carrito</button>`;
     };
     paint();
+    tsMount();
     d.querySelectorAll('input[name=pago],input[name=envAp]').forEach(r=>r.onchange=paint);
     ['c_depto','c_ciudad'].forEach(id=>{ $(id).onchange=()=>setTimeout(()=>{ const antes=esLocal(form); readForm(); if(esLocal(form)!==antes){ const foco=document.activeElement&&document.activeElement.id; renderDrawer(); if(foco&&$(foco)) $(foco).focus(); toast(esLocal(form)?'¡Envío gratis en El Carmen de Chucurí!':'Envío actualizado'); } },0); });
   } else {
@@ -767,16 +792,17 @@ async function confirmOrder(){
   readForm();
   const sub=subtotal(), free=gratis(sub), contra=form.pago==='Contraentrega';
   const miss=[];
-  if(!form.nombre) miss.push('nombre'); if(!form.cedula) miss.push('cédula'); if(!/^\d{7,10}$/.test(form.celular.replace(/\D/g,''))) miss.push('celular válido');
+  if(!form.nombre) miss.push('nombre'); if(!form.cedula) miss.push('cédula'); if(!/^\d{7,10}$/.test(celNum(form.celular))) miss.push('celular válido');
   if(!form.depto) miss.push('departamento'); if(!form.ciudad) miss.push('ciudad'); if(!form.direccion) miss.push('dirección');
   if(!form.trans && !esLocal(form)) miss.push('empresa de envío');
   const er=$('coErr');
   if(miss.length){ er.textContent='Falta completar: '+miss.join(', ')+'.'; er.hidden=false; er.scrollIntoView({block:'center'}); return; }
+  if(ts.key && !ts.token){ er.textContent='Estamos verificando la conexión de seguridad. Espera unos segundos y vuelve a tocar "Confirmar pedido".'; er.hidden=false; tsMount(); return; }
   er.hidden=true;
   const btn=document.querySelector('[data-confirm]'); sending=true;
   if(btn){ btn.disabled=true; btn.textContent='Enviando pedido…'; }
-  const cliente={nombre:form.nombre,cedula:form.cedula,celular:form.celular,depto:form.depto,ciudad:form.ciudad,direccion:form.direccion,barrio:form.barrio,notas:form.notas};
-  const body={cliente, items:cart.map(c=>({id:c.id,qty:c.qty})), pago:form.pago, transportadora:form.trans, envioAparte:!free&&!contra&&form.envioAparte};
+  const cliente={nombre:form.nombre,cedula:form.cedula,celular:celNum(form.celular),depto:form.depto,ciudad:form.ciudad,direccion:form.direccion,barrio:form.barrio,notas:form.notas};
+  const body={cliente, items:cart.map(c=>({id:c.id,qty:c.qty})), pago:form.pago, transportadora:form.trans, envioAparte:!free&&!contra&&form.envioAparte, turnstile:ts.token};
   try{
     const r=await fetch(API_URL,{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(body)});
     const j=await r.json();
@@ -789,20 +815,8 @@ async function confirmOrder(){
     er.textContent = (m && !/fetch|network|json/i.test(m)) ? m : 'No pudimos enviar tu pedido. Revisa tu conexión e inténtalo de nuevo.';
     er.hidden=false; er.scrollIntoView({block:'center'});
     if(btn){ btn.disabled=false; btn.textContent='Confirmar pedido'; }
+    tsReset();
   }finally{ sending=false; }
-}
-
-/* ---------- Imágenes ---------- */
-function readImage(file,max=800){
-  return new Promise(res=>{
-    const fr=new FileReader();
-    fr.onload=()=>{ const img=new Image(); img.onload=()=>{
-      const s=Math.min(1,max/Math.max(img.width,img.height)); const c=document.createElement('canvas');
-      c.width=Math.round(img.width*s); c.height=Math.round(img.height*s);
-      c.getContext('2d').drawImage(img,0,0,c.width,c.height); res(c.toDataURL('image/jpeg',.8)); };
-      img.onerror=()=>res(null); img.src=fr.result; };
-    fr.onerror=()=>res(null); fr.readAsDataURL(file);
-  });
 }
 
 /* ---------- Navegación ---------- */
