@@ -4,12 +4,15 @@
  * - Cada pedido llega a la pestaña "Pedidos" y se descuenta la cantidad.
  * - Avisos de cada pedido por WhatsApp (CallMeBot) y correo: se configuran en la pestaña "Ajustes".
  * - Contador de visitas por día en la pestaña "Visitas".
+ * - Protección contra pedidos falsos: Cloudflare Turnstile (claves en "Ajustes") y límite de pedidos por celular.
  */
 var ENVIO_GRATIS_DESDE = 60000;
 var VALOR_ENVIO = 18000;
 var PESTANA_PEDIDOS = 'Pedidos';
 var PESTANA_AJUSTES = 'Ajustes';
 var PESTANA_VISITAS = 'Visitas';
+var MAX_PEDIDOS_POR_CELULAR = 3;      // por cada 10 minutos
+var TURNSTILE_VERIFY = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
 var ENCABEZADOS_PEDIDOS = ['Fecha', 'Pedido', 'Estado', 'Cliente', 'Cédula', 'Celular', 'Departamento',
   'Ciudad', 'Dirección', 'Barrio', 'Indicaciones', 'Productos', 'Subtotal', 'Envío', 'Total',
   'Forma de pago', 'Transferir', 'Cobrar al recibir', 'Transportadora', 'Ganancia'];
@@ -22,28 +25,48 @@ function doGet(e) {
     return { id: p.id, seccion: p.seccion, nombre: p.nombre, precio: p.precio, cantidad: p.cantidad,
       frase: p.frase, descripcion: p.descripcion, fotos: p.fotos, tipo: p.tipo, material: p.material };
   });
-  return json_({ ok: true, productos: productos, envioGratisDesde: ENVIO_GRATIS_DESDE, valorEnvio: VALOR_ENVIO });
+  var aj = {};
+  try { aj = ajustes_(); } catch (err) {}
+  return json_({ ok: true, productos: productos, envioGratisDesde: ENVIO_GRATIS_DESDE, valorEnvio: VALOR_ENVIO,
+    turnstileSiteKey: aj.turnstile_sitekey || '' });
 }
 
 function doPost(e) {
   var lock = LockService.getScriptLock();
-  lock.waitLock(20000);
+  var conLock = false;
   try {
     var d = JSON.parse(e.postData.contents);
     var c = d.cliente || {};
     ['nombre', 'cedula', 'celular', 'depto', 'ciudad', 'direccion'].forEach(function (k) {
       if (!String(c[k] || '').trim()) throw new Error('Falta completar: ' + k);
     });
+    c.celular = celular_(c.celular);
+    if (!c.celular) throw new Error('Revisa el número de celular.');
+
+    var aj = {};
+    try { aj = ajustes_(); } catch (err) {}
+    verificarTurnstile_(aj.turnstile_secret, d.turnstile);
+    limitarPedidos_(c.celular);
+
+    conLock = lock.tryLock(20000);
+    if (!conLock) throw new Error('Hay muchos pedidos en este momento. Intenta de nuevo en un minuto.');
     var pago = ['Nequi', 'Bre-B', 'Contraentrega'].indexOf(d.pago) >= 0 ? d.pago : 'Nequi';
     var transportadora = ['Servientrega', 'Interrapidísimo'].indexOf(d.transportadora) >= 0 ? d.transportadora : 'Servientrega';
     if (!d.items || !d.items.length) throw new Error('El carrito está vacío.');
 
+    // Une líneas repetidas del mismo producto para validar el stock con la cantidad total.
+    var porId = {}, items = [];
+    d.items.forEach(function (it) {
+      var id = String(it.id), qty = Math.max(1, Math.floor(Number(it.qty) || 0));
+      if (porId[id]) porId[id].qty += qty; else { porId[id] = { id: id, qty: qty }; items.push(porId[id]); }
+    });
+
     var hoja = SpreadsheetApp.getActive().getSheets()[0];
     var productos = leerProductos_();
     var lineas = [], subtotal = 0, ganancia = 0, cambios = [];
-    d.items.forEach(function (it) {
-      var p = productos.filter(function (x) { return x.id === String(it.id); })[0];
-      var qty = Math.max(1, Math.floor(Number(it.qty) || 0));
+    items.forEach(function (it) {
+      var p = productos.filter(function (x) { return x.id === it.id; })[0];
+      var qty = it.qty;
       if (!p || !p.mostrar || !p.precio) throw new Error('Un producto ya no está disponible.');
       if (p.cantidad < qty) throw new Error('Solo quedan ' + p.cantidad + ' de "' + p.nombre + '".');
       subtotal += p.precio * qty;
@@ -64,11 +87,15 @@ function doPost(e) {
     cambios.forEach(function (ch) { hoja.getRange(ch.fila, colCantidad).setValue(ch.nueva); });
 
     var ped = hojaPedidos_();
-    var numero = 'KAT-' + ('0000' + ped.getLastRow()).slice(-4);
+    var numero = siguientePedido_(ped);
     ped.appendRow([new Date(), numero, pago === 'Contraentrega' ? 'Contraentrega · por enviar' : 'Pendiente de pago',
       c.nombre, "'" + c.cedula, "'" + c.celular, c.depto, c.ciudad, c.direccion, c.barrio || '', c.notas || '',
       lineas.join('\n'), subtotal, envio, total, pago + (envioAparte ? ' (envío al recibir)' : ''),
       transferir, alRecibir, transportadora, ganancia]);
+
+    SpreadsheetApp.flush();
+    contarPedido_(c.celular);
+    lock.releaseLock(); conLock = false;
 
     avisar_(numero, c, lineas, subtotal, envio, total, pago, envioAparte, transferir, alRecibir, transportadora, ganancia);
 
@@ -77,8 +104,49 @@ function doPost(e) {
   } catch (err) {
     return json_({ ok: false, error: String(err.message || err) });
   } finally {
-    lock.releaseLock();
+    if (conLock) lock.releaseLock();
   }
+}
+
+/** Deja solo los 10 dígitos del celular colombiano (quita +57, espacios y guiones). */
+function celular_(v) {
+  var t = String(v || '').replace(/\D/g, '');
+  if (t.length === 12 && t.indexOf('57') === 0) t = t.slice(2);
+  return /^\d{7,10}$/.test(t) ? t : '';
+}
+
+/** Cloudflare Turnstile: solo se exige si "turnstile_secret" tiene valor en la pestaña Ajustes. */
+function verificarTurnstile_(secret, token) {
+  if (!secret) return;
+  var msg = 'No pudimos verificar que eres una persona. Recarga la página e inténtalo de nuevo.';
+  if (!token) throw new Error(msg);
+  var r = UrlFetchApp.fetch(TURNSTILE_VERIFY, { method: 'post', muteHttpExceptions: true,
+    payload: { secret: secret, response: String(token) } });
+  var j = {};
+  try { j = JSON.parse(r.getContentText()); } catch (err) {}
+  if (!j.success) throw new Error(msg);
+}
+
+/** Máximo MAX_PEDIDOS_POR_CELULAR pedidos por celular cada 10 minutos (frena pedidos falsos en serie). */
+function limitarPedidos_(cel) {
+  var cache = CacheService.getScriptCache(), k = 'ped_' + cel;
+  var n = Number(cache.get(k)) || 0;
+  if (n >= MAX_PEDIDOS_POR_CELULAR) throw new Error('Ya recibimos varios pedidos de este celular. Escríbenos por WhatsApp al 321 297 2635.');
+}
+
+function contarPedido_(cel) {
+  var cache = CacheService.getScriptCache(), k = 'ped_' + cel;
+  cache.put(k, String((Number(cache.get(k)) || 0) + 1), 600);
+}
+
+/** Número de pedido siguiente al mayor existente (no se repite aunque se borren filas). */
+function siguientePedido_(ped) {
+  var max = 0, n = ped.getLastRow();
+  if (n > 1) ped.getRange(2, 2, n - 1, 1).getValues().forEach(function (r) {
+    var m = /^KAT-(\d+)$/.exec(String(r[0]).trim());
+    if (m) max = Math.max(max, Number(m[1]));
+  });
+  return 'KAT-' + ('0000' + (max + 1)).slice(-4);
 }
 
 /** Envío gratis para El Carmen de Chucurí, Santander. */
@@ -141,6 +209,15 @@ function hojaAjustes_() {
     aj.getRange(1, 1, 1, 3).setFontWeight('bold');
   }
   return aj;
+}
+
+/** Agrega a "Ajustes" las filas que falten (para hojas creadas antes de estas opciones). */
+function completarAjustes_() {
+  var aj = hojaAjustes_();
+  var hay = aj.getDataRange().getValues().map(function (r) { return String(r[0]).trim(); });
+  [['turnstile_sitekey', '', 'Cloudflare Turnstile: "Site Key" del widget (pública). Vacío = sin verificación'],
+   ['turnstile_secret', '', 'Cloudflare Turnstile: "Secret Key" del widget (privada). Vacío = sin verificación']
+  ].forEach(function (f) { if (hay.indexOf(f[0]) < 0) aj.appendRow(f); });
 }
 
 function ajustes_() {
@@ -215,6 +292,7 @@ function contarVisita_() {
 function prepararTienda() {
   hojaPedidos_();
   hojaAjustes_();
+  completarAjustes_();
   hojaVisitas_();
   Logger.log('Listo. Productos encontrados: ' + leerProductos_().length);
 }
